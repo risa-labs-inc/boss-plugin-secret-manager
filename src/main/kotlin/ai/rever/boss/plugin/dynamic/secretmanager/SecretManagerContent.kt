@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -562,7 +563,8 @@ private fun SecretManagerView(
             },
             isLoading = state.isOperationInProgress,
             isLoadingShares = state.isLoadingShares,
-            isLoadingUsers = state.isLoadingUsers
+            isLoadingUsers = state.isLoadingUsers,
+            error = state.shareDialogError,
         )
     }
 
@@ -2223,7 +2225,8 @@ private fun ShareSecretDialog(
     onSearchUsers: (String) -> Unit,
     isLoading: Boolean,
     isLoadingShares: Boolean,
-    isLoadingUsers: Boolean
+    isLoadingUsers: Boolean,
+    error: String? = null,
 ) {
     var searchQuery by remember { mutableStateOf("") }
     // Clicks write `tabSelection`; every read goes through the clamped `selectedTab`.
@@ -2273,8 +2276,11 @@ private fun ShareSecretDialog(
                             strokeWidth = 2.dp
                         )
                     } else {
+                      // Capped and scrollable: uncapped, three or more shares pushed the
+                      // Done button out of the 500dp dialog (live-tested 2026-12-15).
+                      Column(modifier = Modifier.heightIn(max = 104.dp).verticalScroll(rememberScrollState())) {
                         shares.forEach { share ->
-                            val presentation = presentShareTarget(share, shareTargets[share.shareId])
+                            val presentation = presentShareTarget(share, shareTargets[share.shareId], availableRoles)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2314,6 +2320,7 @@ private fun ShareSecretDialog(
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                         }
+                      }
                     }
 
                     Spacer(modifier = Modifier.height(16.dp))
@@ -2344,6 +2351,17 @@ private fun ShareSecretDialog(
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
+
+                if (error != null) {
+                    // In the dialog, where the person is looking: the panel's own error
+                    // renders behind the modal.
+                    Text(
+                        error,
+                        color = BossThemeColors.ErrorColor,
+                        style = SecretPanelType.meta,
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                    )
+                }
 
                 if (selectedTab == 0) {
                     // User search
@@ -2404,10 +2422,20 @@ private fun ShareSecretDialog(
                         }
                     } else {
                         val usersListState = rememberLazyListState()
+                        if (availableUsers.isEmpty() && error == null) {
+                            Text(
+                                if (searchQuery.isBlank()) "No teammates yet. People in your organisations appear here."
+                                else "No one in your organisations matches \"${searchQuery.trim()}\".",
+                                color = BossThemeColors.TextSecondary,
+                                style = SecretPanelType.meta,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
                         LazyColumn(
                             state = usersListState,
                             modifier = Modifier
-                                .height(150.dp)
+                                .weight(1f, fill = false)
+                                .heightIn(max = 150.dp)
                                 .lazyListScrollbar(
                                     listState = usersListState,
                                     direction = Orientation.Vertical,
@@ -2449,7 +2477,8 @@ private fun ShareSecretDialog(
                     LazyColumn(
                         state = rolesListState,
                         modifier = Modifier
-                            .height(150.dp)
+                            .weight(1f, fill = false)
+                            .heightIn(max = 150.dp)
                             .lazyListScrollbar(
                                 listState = rolesListState,
                                 direction = Orientation.Vertical,
@@ -2524,12 +2553,19 @@ internal data class ShareTargetPresentation(
 internal fun presentShareTarget(
     share: SecretShareData,
     organization: SecretShareTargetState?,
+    offeredRoles: List<ShareRoleRow> = emptyList(),
 ): ShareTargetPresentation =
     when {
         share.sharedWithUserId != null ->
             ShareTargetPresentation(share.sharedWithUserEmail ?: requireNotNull(share.sharedWithUserId), "User", true)
-        share.sharedWithRoleId != null ->
-            ShareTargetPresentation(share.sharedWithRoleName ?: requireNotNull(share.sharedWithRoleId), "Role", true)
+        share.sharedWithRoleId != null -> {
+            // The same words as the Roles tab ("Engineering · Acme Health"), not the internal
+            // name ("acme_engineering") the share row carries.
+            val offered = offeredRoles.firstOrNull { it.id == share.sharedWithRoleId }
+            val label = offered?.let { r -> r.orgName?.let { "${r.name} · $it" } ?: r.name }
+                ?: share.sharedWithRoleName ?: requireNotNull(share.sharedWithRoleId)
+            ShareTargetPresentation(label, "Role", true)
+        }
         organization?.orgId != null ->
             // UnshareSecretRequestData has no organisation target yet. Rendering a destructive
             // button would submit an all-null target and can never revoke the row correctly.

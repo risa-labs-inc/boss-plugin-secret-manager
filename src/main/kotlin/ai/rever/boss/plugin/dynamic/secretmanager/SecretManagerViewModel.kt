@@ -92,6 +92,7 @@ class SecretManagerViewModel(
     // still return. Generations ensure only the newest authorization snapshot may mutate state.
     private var secretsRequestGeneration = 0L
     private var shareRequestGeneration = 0L
+    private var usersRequestGeneration = 0L
 
     /**
      * The permission collector, which is the only launch here that never completes.
@@ -817,7 +818,8 @@ class SecretManagerViewModel(
             selectedSecret = secret,
             secretShares = emptyList(),
             secretShareTargets = emptyMap(),
-            isLoadingShares = false
+            isLoadingShares = false,
+            shareDialogError = null,
         )
         loadSecretShares(secret.id)
         // Share targets are fetched lazily on first dialog open (see initialize);
@@ -842,8 +844,19 @@ class SecretManagerViewModel(
             selectedSecret = null,
             secretShares = emptyList(),
             secretShareTargets = emptyMap(),
-            isLoadingShares = false
+            isLoadingShares = false,
+            shareDialogError = null,
         )
+    }
+
+    /**
+     * A share-dialog failure goes in the dialog, where the person is looking. `errorMessage`
+     * renders in the panel body BEHIND the modal: live-tested 2026-12-15, a failed search left the
+     * previous results on screen with no word of the failure, and closing the dialog then showed
+     * a raw "RPC ... HTTP 500" page. With no dialog open it is the panel's error as before.
+     */
+    private fun shareFailure(message: String) {
+        state = if (state.showShareDialog) state.copy(shareDialogError = message) else state.copy(errorMessage = message)
     }
 
     /**
@@ -1080,10 +1093,8 @@ class SecretManagerViewModel(
                 }
                 val error = exception.message ?: "Unknown error"
                 logTiming("getSecretShares", elapsedMsSince(startedAt), error, failed = true)
-                state = state.copy(
-                    isLoadingShares = false,
-                    errorMessage = error
-                )
+                state = state.copy(isLoadingShares = false)
+                shareFailure(ShareTargets.friendlyError(error, "Couldn't load who this is shared with."))
             }
         }
     }
@@ -1104,7 +1115,7 @@ class SecretManagerViewModel(
             return
         }
 
-        state = state.copy(isOperationInProgress = true)
+        state = state.copy(isOperationInProgress = true, shareDialogError = null)
 
         scope.launch {
             val result = secretDataProvider?.shareSecret(request)
@@ -1113,17 +1124,15 @@ class SecretManagerViewModel(
                 state = state.copy(isOperationInProgress = false)
                 loadSecretShares(request.secretId)
             }?.onFailure { exception ->
-                state = state.copy(
-                    isOperationInProgress = false,
-                    errorMessage = exception.message ?: "Unknown error"
-                )
+                state = state.copy(isOperationInProgress = false)
+                shareFailure(ShareTargets.friendlyError(exception.message, "Couldn't share. Try again."))
             }
         }
     }
 
     fun unshareSecret(secretId: String, userId: String? = null, roleId: String? = null) {
         if (refuseUnmanaged(secretId, "revoke share")) return
-        state = state.copy(isOperationInProgress = true)
+        state = state.copy(isOperationInProgress = true, shareDialogError = null)
 
         scope.launch {
             val request = UnshareSecretRequestData(
@@ -1138,10 +1147,8 @@ class SecretManagerViewModel(
                 state = state.copy(isOperationInProgress = false)
                 loadSecretShares(secretId)
             }?.onFailure { exception ->
-                state = state.copy(
-                    isOperationInProgress = false,
-                    errorMessage = exception.message ?: "Unknown error"
-                )
+                state = state.copy(isOperationInProgress = false)
+                shareFailure(ShareTargets.friendlyError(exception.message, "Couldn't remove access. Try again."))
             }
         }
     }
@@ -1163,6 +1170,9 @@ class SecretManagerViewModel(
         }
         state = state.copy(isLoadingUsers = true)
         val q = query?.trim().orEmpty()
+        // Each keystroke searches; only the newest search may write the list, or a slow
+        // answer for "er" lands after the one for "erin" and shows the wrong people.
+        val generation = ++usersRequestGeneration
 
         scope.launch {
             val startedAt = System.nanoTime()
@@ -1178,18 +1188,22 @@ class SecretManagerViewModel(
                 directory = directory.getOrNull()?.let(ShareTargets::parseDirectory),
                 selfId = authDataProvider?.currentUser?.value?.id,
             )
+            if (generation != usersRequestGeneration) return@launch
             if (users == null) {
                 val error = recipients.exceptionOrNull()?.message
                     ?: directory.exceptionOrNull()?.message
                     ?: "Couldn't search users."
                 logTiming("share users", elapsedMsSince(startedAt), error, failed = true)
-                state = state.copy(isLoadingUsers = false, errorMessage = error)
+                // Clear the list: the previous search's people under a new query read as its answer.
+                usersLoaded = false
+                state = state.copy(isLoadingUsers = false, availableUsers = emptyList())
+                shareFailure(ShareTargets.friendlyError(error, "Couldn't search people right now. Check your connection and try again."))
                 return@launch
             }
             logTiming("share users", elapsedMsSince(startedAt), "${users.size} users")
             usersLoaded = true
             usersListFiltered = q.isNotEmpty()
-            state = state.copy(availableUsers = users, isLoadingUsers = false)
+            state = state.copy(availableUsers = users, isLoadingUsers = false, shareDialogError = null)
         }
     }
 
@@ -1436,6 +1450,8 @@ data class SecretManagerState(
     val isLoadingMore: Boolean = false,
     val isOperationInProgress: Boolean = false,
     val errorMessage: String? = null,
+    /** A share-dialog failure, shown inside the dialog (the panel error renders behind it). */
+    val shareDialogError: String? = null,
     val searchQuery: String = "",
     val showCreateDialog: Boolean = false,
     val showEditDialog: Boolean = false,

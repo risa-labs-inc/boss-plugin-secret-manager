@@ -160,6 +160,99 @@ class ShareTargetsTest {
         assertEquals(0, supabase.roleSelects, "the full role table is never read without the permission")
     }
 
+    // ---- live-test regressions (2026-12-15, isolated BOSS against a local Supabase) ----
+
+    /** Live: with the database down the dialog kept the last results and said nothing. */
+    @Test
+    fun `a failed search says so in the dialog and clears the old results`() = runTest {
+        val supabase = ScriptedSupabase(recipients = """{"success":true,"data":[{"user_id":"u2","email":"bob@example.com"}]}""")
+        val vm = viewModel(this, supabase)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        vm.searchUsersForSharing("bob")
+        advanceUntilIdle()
+        assertEquals(listOf("u2"), vm.state.availableUsers.map { it.id })
+
+        supabase.recipients = null
+        supabase.directory = null
+        vm.searchUsersForSharing("erin")
+        advanceUntilIdle()
+
+        assertEquals(emptyList(), vm.state.availableUsers, "bob must not stand in as the answer for erin")
+        assertEquals("Couldn't search people right now. Check your connection and try again.", vm.state.shareDialogError)
+        assertNull(vm.state.errorMessage, "not the panel error behind the modal")
+
+        supabase.recipients = """{"success":true,"data":[{"user_id":"u3","email":"erin@example.com"}]}"""
+        supabase.directory = "[]"
+        vm.searchUsersForSharing("erin")
+        advanceUntilIdle()
+        assertEquals(listOf("u3"), vm.state.availableUsers.map { it.id })
+        assertNull(vm.state.shareDialogError, "a good answer clears the error")
+    }
+
+    @Test
+    fun `a slow answer for an older query never replaces the newer one`() = runTest {
+        val supabase = ScriptedSupabase(
+            recipients = """{"success":true,"data":[{"user_id":"u3","email":"erin@example.com"}]}""",
+            latency = { if ("\"er\"" in it) 2_000L else 10L },
+        )
+        val vm = viewModel(this, supabase)
+        advanceUntilIdle()
+
+        vm.searchUsersForSharing("er")
+        vm.searchUsersForSharing("erin")
+        advanceUntilIdle()
+
+        assertEquals(2, supabase.recipientParams.count { "\"er" in it })
+        assertFalse(vm.state.isLoadingUsers)
+        assertEquals(listOf("u3"), vm.state.availableUsers.map { it.id })
+    }
+
+    @Test
+    fun `a refused share shows the server's reason in the dialog`() = runTest {
+        val shares = RecordingShares(
+            refusal = "Unauthorized: you can share with the roles of your own organisations. Other roles need the secret.share.role permission.",
+        )
+        val vm = viewModel(this, ScriptedSupabase(), shares)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+
+        vm.shareSecret(ShareSecretRequestData(secretId = "s1", targetUserId = "u2"))
+        advanceUntilIdle()
+
+        assertEquals(
+            "You can share with the roles of your own organisations. Other roles need the secret.share.role permission.",
+            vm.state.shareDialogError,
+        )
+        assertNull(vm.state.errorMessage)
+        assertFalse(vm.state.isOperationInProgress)
+
+        vm.hideShareDialog()
+        assertNull(vm.state.shareDialogError, "closing the dialog drops its error")
+    }
+
+    @Test
+    fun `transport noise and dead sessions read as people words`() {
+        val fallback = "Couldn't share. Try again."
+        assertEquals(fallback, ShareTargets.friendlyError("rpc(share_secret): Supabase request failed (HTTP 500)", fallback))
+        assertEquals(fallback, ShareTargets.friendlyError(null, fallback))
+        assertEquals(ShareTargets.SESSION_EXPIRED, ShareTargets.friendlyError("JWT expired", fallback))
+        assertEquals(ShareTargets.SESSION_EXPIRED, ShareTargets.friendlyError("Not authenticated", fallback))
+        assertEquals("Secret not found", ShareTargets.friendlyError("Secret not found", fallback))
+    }
+
+    @Test
+    fun `a role share is labelled the way the Roles tab names it`() {
+        val share = ai.rever.boss.plugin.api.SecretShareData(
+            shareId = "sh1", sharedWithRoleId = "r1", sharedWithRoleName = "acme_engineering",
+            accessLevel = "read", sharedByEmail = "me@example.com", createdAt = "2026-12-15T00:00:00Z",
+        )
+        val offered = listOf(ShareRoleRow("r1", "Engineering", null, "Acme Health"))
+        assertEquals("Engineering · Acme Health", presentShareTarget(share, null, offered).label)
+        assertEquals("acme_engineering", presentShareTarget(share, null).label, "falls back to the stored name")
+    }
+
     // ---------------------------------------------------------------------------------
 
     private fun viewModel(
@@ -177,9 +270,11 @@ class ShareTargetsTest {
 
     /** Null for an RPC means "this backend does not have it" (PostgREST 404). */
     private class ScriptedSupabase(
-        private val recipients: String? = """{"success":true,"data":[]}""",
-        private val directory: String = "[]",
+        var recipients: String? = """{"success":true,"data":[]}""",
+        var directory: String? = "[]",
         private val roles: String? = null,
+        /** Virtual milliseconds the recipients RPC takes for a given params body. */
+        private val latency: (String) -> Long = { 0L },
     ) : SupabaseDataProvider {
         val recipientParams = mutableListOf<String>()
         var roleSelects = 0
@@ -187,14 +282,19 @@ class ShareTargetsTest {
 
         override suspend fun select(table: String, columns: String, filters: List<QueryFilter>, range: QueryRange?): Result<String> =
             when (table) {
-                "users_with_roles" -> Result.success(directory)
+                "users_with_roles" -> directory?.let { Result.success(it) }
+                    ?: Result.failure(IllegalStateException("select(users_with_roles): Supabase request failed (HTTP 503)"))
                 "roles" -> { roleSelects++; Result.success("[]") }
                 else -> Result.success("[]")
             }
 
         override suspend fun rpc(function: String, parameters: String): Result<String> {
             val body = when (function) {
-                ShareTargets.RECIPIENTS_RPC -> { recipientParams += parameters; recipients }
+                ShareTargets.RECIPIENTS_RPC -> {
+                    recipientParams += parameters
+                    kotlinx.coroutines.delay(latency(parameters))
+                    recipients
+                }
                 ShareTargets.ROLES_RPC -> roles
                 else -> null
             }
@@ -202,9 +302,10 @@ class ShareTargetsTest {
         }
     }
 
-    private class RecordingShares : SecretDataProvider by FakeSecretDataProvider(listOf(SECRET)) {
+    private class RecordingShares(private val refusal: String? = null) : SecretDataProvider by FakeSecretDataProvider(listOf(SECRET)) {
         val shares = mutableListOf<ShareSecretRequestData>()
         override suspend fun shareSecret(request: ShareSecretRequestData): Result<Unit> {
+            if (refusal != null) return Result.failure(IllegalStateException(refusal))
             shares += request
             return Result.success(Unit)
         }

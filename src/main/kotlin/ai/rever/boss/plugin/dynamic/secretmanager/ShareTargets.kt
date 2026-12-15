@@ -80,6 +80,31 @@ internal object ShareTargets {
             .take(limit)
     }
 
+    /**
+     * What the share dialog says when something fails. The server's own refusals are written for
+     * people ("Unauthorized: you can share with the roles of your own organisations...") and are
+     * shown as they are, minus the "Unauthorized:" prefix; transport noise ("rpc(...): Supabase
+     * request failed (HTTP 500)") becomes [fallback]; a dead session says to sign in again.
+     */
+    fun friendlyError(raw: String?, fallback: String): String {
+        val m = raw?.trim().orEmpty()
+        val lower = m.lowercase()
+        return when {
+            m.isEmpty() -> fallback
+            "not authenticated" in lower || "jwt" in lower || "http 401" in lower || ("session" in lower && "expired" in lower) ->
+                SESSION_EXPIRED
+            TECHNICAL.containsMatchIn(m) -> fallback
+            else -> m.removePrefix("Unauthorized:").trim().replaceFirstChar { it.uppercase() }
+        }
+    }
+
+    const val SESSION_EXPIRED = "Your BOSS session has expired. Sign in again, then retry."
+
+    private val TECHNICAL = Regex(
+        """rpc\(|HTTP \d{3}|\b[45]\d{2}\b|PGRST|function|Supabase|Exception|timed? ?out|Unable to resolve|Connection|ECONN|socket""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private fun successData(body: String): JsonArray? {
         val root = runCatching { json.parseToJsonElement(body) }.getOrNull() as? JsonObject ?: return null
         if ((root["success"] as? JsonPrimitive)?.booleanOrNull == false) return null
