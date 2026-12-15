@@ -49,6 +49,19 @@ internal const val PERMISSION_SHARE_WITH_ROLE = "secret.share.role"
 @Serializable
 data class ShareUserRow(val id: String, val email: String)
 
+/**
+ * A host that throws instead of returning a failed Result would cancel the plugin scope
+ * through `async`; turn it into the failure it is. Cancellation still propagates.
+ */
+private suspend fun <T> settled(call: suspend () -> Result<T>): Result<T> =
+    try {
+        call()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+
 @Serializable
 data class ShareRoleRow(
     val id: String,
@@ -56,7 +69,10 @@ data class ShareRoleRow(
     val description: String? = null,
     /** The organisation an organisation role belongs to; null for a global role. */
     val orgName: String? = null,
-)
+) {
+    /** The words both the Roles tab and a share row use: "Engineering · Acme Health". */
+    val displayName: String get() = orgName?.let { "$name · $it" } ?: name
+}
 
 /**
  * ViewModel for Secret Manager panel.
@@ -132,6 +148,8 @@ class SecretManagerViewModel(
     // Lazy-load guards for share-dialog data and the API-key permission check
     private var usersLoaded = false
     private var rolesLoaded = false
+    // The account the cached share-dialog lists belong to (see observeRoleSharePermission)
+    private var observedUserId: String? = null
     // True while availableUsers holds a search-filtered subset rather than the full list
     private var usersListFiltered = false
     private var apiKeyPermissionChecked = false
@@ -179,9 +197,31 @@ class SecretManagerViewModel(
     private fun observeRoleSharePermission() {
         val auth = authDataProvider ?: return
         permissionJob = scope.launch {
-            combine(auth.userPermissions, auth.isAdmin) { _, _ ->
-                auth.hasPermission(PERMISSION_SHARE_WITH_ROLE)
-            }.collect { canShare ->
+            combine(auth.userPermissions, auth.isAdmin, auth.currentUser) { _, _, user ->
+                auth.hasPermission(PERMISSION_SHARE_WITH_ROLE) to user?.id
+            }.collect { (canShare, userId) ->
+                if (userId != observedUserId) {
+                    // A different account on the same panel (sign out, sign in): the cached
+                    // people and organisation roles are the previous account's. Neither
+                    // account need hold the permission, so no flip would clear them.
+                    observedUserId = userId
+                    usersLoaded = false
+                    usersListFiltered = false
+                    usersRequestGeneration++
+                    usersSearchJob?.cancel()
+                    rolesLoaded = false
+                    rolesRequestGeneration++
+                    state = state.copy(
+                        availableUsers = emptyList(),
+                        availableRoles = emptyList(),
+                        isLoadingUsers = false,
+                        isLoadingRoles = false,
+                    )
+                    if (state.showShareDialog) {
+                        loadAvailableRoles()
+                        fetchShareUsers(null)
+                    }
+                }
                 if (canShare != state.canShareWithRoles) {
                     state = state.copy(canShareWithRoles = canShare)
                     // The Tab appears the instant the flag flips, so a claim landing while
@@ -1188,19 +1228,28 @@ class SecretManagerViewModel(
         usersSearchJob = scope.launch {
             val startedAt = System.nanoTime()
             // Independent reads, asked together: one round trip per keystroke, not two.
-            val recipientsCall = async { provider.rpc(ShareTargets.RECIPIENTS_RPC, ShareTargets.recipientsParams(q)) }
+            val recipientsCall = async { settled { provider.rpc(ShareTargets.RECIPIENTS_RPC, ShareTargets.recipientsParams(q)) } }
             val directoryCall = async {
-                provider.select(
-                    table = "users_with_roles",
-                    columns = "id,email",
-                    filters = if (q.isEmpty()) emptyList() else listOf(QueryFilter("email", FilterOperator.ILIKE, ShareTargets.ilikeContains(q))),
-                    range = QueryRange(0, ShareTargets.PAGE - 1L)
-                )
+                settled {
+                    provider.select(
+                        table = "users_with_roles",
+                        columns = "id,email",
+                        filters = if (q.isEmpty()) emptyList() else listOf(QueryFilter("email", FilterOperator.ILIKE, ShareTargets.ilikeContains(q))),
+                        range = QueryRange(0, ShareTargets.PAGE - 1L)
+                    )
+                }
             }
             val recipients = recipientsCall.await()
             val directory = directoryCall.await()
             val users = ShareTargets.mergeUsers(
-                recipients = recipients.getOrNull()?.let(ShareTargets::parseRecipients),
+                // An admin reads the whole view, so on a backend without the RPC (an older
+                // deployment, not an outage) the view alone is a complete answer. For anyone
+                // else it only ever holds their own row, so a missing RPC stays a failure.
+                recipients = recipients.getOrNull()?.let(ShareTargets::parseRecipients)
+                    ?: emptyList<ShareUserRow>().takeIf {
+                        authDataProvider?.isAdmin?.value == true &&
+                            ShareTargets.isMissingFunction(recipients.exceptionOrNull()?.message)
+                    },
                 directory = directory.getOrNull()?.let(ShareTargets::parseDirectory),
                 selfId = authDataProvider?.currentUser?.value?.id,
             )

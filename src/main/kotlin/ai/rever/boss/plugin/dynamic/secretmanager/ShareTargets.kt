@@ -103,7 +103,7 @@ internal object ShareTargets {
     const val SESSION_EXPIRED = "Your BOSS session has expired. Sign in again, then retry."
 
     private val TECHNICAL = Regex(
-        """rpc\(|select\(|HTTP \d{3}|PGRST\d+|Supabase request|Exception|Request timeout|timed out|Unable to resolve|Connection refused|ECONN|socket""",
+        """rpc\(|select\(|violates|constraint|duplicate key|row-level security|relation "|column "|HTTP \d{3}|PGRST\d+|Supabase request|Exception|Request timeout|timed out|Unable to resolve|Connection refused|ECONN|socket""",
         RegexOption.IGNORE_CASE,
     )
 

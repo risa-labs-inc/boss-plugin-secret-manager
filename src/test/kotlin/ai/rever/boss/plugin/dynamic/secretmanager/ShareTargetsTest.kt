@@ -322,6 +322,69 @@ class ShareTargetsTest {
         assertFalse(ShareTargets.isMissingFunction("rpc(x): Supabase request failed (HTTP 500)"))
     }
 
+
+    /** Roles are per user; neither account holds the permission, so nothing else would clear them. */
+    @Test
+    fun `a different account on the same panel does not see the last one's roles`() = runTest {
+        val auth = MutableAuth(emptySet())
+        val roles = RolesBackend(auth)
+        val vm = viewModelWith(this, roles, RecordingShares(), auth)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+        assertEquals(listOf("r1"), vm.state.availableRoles.map { it.id }, "precondition")
+        vm.hideShareDialog()
+
+        auth.signInAs("someone-else")
+        advanceUntilIdle()
+        assertTrue(vm.state.availableRoles.isEmpty(), "the previous account's roles are gone")
+        assertFalse(vm.state.canShareWithRole("r1"))
+
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+        assertEquals(2, roles.rpcCalls, "the new account asks for its own")
+    }
+
+    @Test
+    fun `an admin on a backend without the recipients RPC who matches nobody sees no one, not an outage`() = runTest {
+        val supabase = ScriptedSupabase(recipients = null, directory = "[]")
+        val vm = viewModelWith(this, supabase, RecordingShares(), MutableAuth(emptySet(), admin = true))
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+
+        assertNull(vm.state.shareDialogError)
+        assertTrue(vm.state.availableUsers.isEmpty())
+    }
+
+    @Test
+    fun `a host that throws is a failed search, not a cancelled plugin`() = runTest {
+        val throwing = object : SupabaseDataProvider by ScriptedSupabase() {
+            override suspend fun select(table: String, columns: String, filters: List<QueryFilter>, range: QueryRange?): Result<String> =
+                throw IllegalStateException("boom")
+        }
+        val vm = viewModel(this, throwing)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+        // The recipients RPC answered with nobody and the directory threw: the answer is "nobody",
+        // and above all the scope is still alive for the next search.
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+        assertFalse(vm.state.isLoadingUsers)
+    }
+
+    @Test
+    fun `database constraint text is never shown to people`() {
+        val fallback = "Couldn't share. Try again."
+        assertEquals(fallback, ShareTargets.friendlyError("""duplicate key value violates unique constraint "secret_shares_secret_id_user_id_key"""", fallback))
+        assertEquals(fallback, ShareTargets.friendlyError("new row violates row-level security policy for table \"secret_shares\"", fallback))
+        assertEquals(
+            "You must be the owner, an organisation administrator, or an admin to share this secret",
+            ShareTargets.friendlyError("Unauthorized: You must be the owner, an organisation administrator, or an admin to share this secret", fallback),
+        )
+    }
+
     @Test
     fun `a transient roles failure is asked again on the next open`() = runTest {
         val auth = MutableAuth(emptySet())
@@ -371,10 +434,11 @@ class ShareTargetsTest {
         }
     }
 
-    private class MutableAuth(perms: Set<String>) : AuthDataProvider {
-        override val currentUser: StateFlow<UserData?> =
-            MutableStateFlow(UserData("me", "me@example.com", null, null, listOf("user"), 0L))
-        override val isAdmin: StateFlow<Boolean> = MutableStateFlow(false)
+    private class MutableAuth(perms: Set<String>, admin: Boolean = false) : AuthDataProvider {
+        private val userFlow = MutableStateFlow<UserData?>(UserData("me", "me@example.com", null, null, listOf("user"), 0L))
+        override val currentUser: StateFlow<UserData?> = userFlow
+        fun signInAs(id: String) { userFlow.value = UserData(id, "$id@example.com", null, null, listOf("user"), 0L) }
+        override val isAdmin: StateFlow<Boolean> = MutableStateFlow(admin)
         private val permsFlow = MutableStateFlow(perms)
         override val userPermissions: StateFlow<Set<String>> = permsFlow
         fun set(p: Set<String>) { permsFlow.value = p }

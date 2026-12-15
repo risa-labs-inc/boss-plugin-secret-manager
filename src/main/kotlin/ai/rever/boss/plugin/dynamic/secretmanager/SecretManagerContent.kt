@@ -2276,8 +2276,8 @@ private fun ShareSecretDialog(
                             strokeWidth = 2.dp
                         )
                     } else {
-                      // Capped and scrollable: uncapped, three or more shares pushed the
-                      // Done button out of the 500dp dialog (live-tested 2026-12-15).
+                        // Capped and scrollable: uncapped, three or more shares pushed the
+                        // Done button out of the 500dp dialog (live-tested 2026-12-15).
                         Column(modifier = Modifier.heightIn(max = 104.dp).verticalScroll(rememberScrollState())) {
                             shares.forEach { share ->
                                 val presentation = presentShareTarget(share, shareTargets[share.shareId], availableRoles)
@@ -2507,7 +2507,7 @@ private fun ShareSecretDialog(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column {
                                     Text(
-                                        role.orgName?.let { "${role.name} · $it" } ?: role.name,
+                                        role.displayName,
                                         color = BossThemeColors.TextPrimary,
                                         style = SecretPanelType.meta
                                     )
@@ -2562,7 +2562,7 @@ internal fun presentShareTarget(
             // The same words as the Roles tab ("Engineering · Acme Health"), not the internal
             // name ("acme_engineering") the share row carries.
             val offered = offeredRoles.firstOrNull { it.id == share.sharedWithRoleId }
-            val label = offered?.let { r -> r.orgName?.let { "${r.name} · $it" } ?: r.name }
+            val label = offered?.displayName
                 ?: share.sharedWithRoleName ?: requireNotNull(share.sharedWithRoleId)
             ShareTargetPresentation(label, "Role", true)
         }

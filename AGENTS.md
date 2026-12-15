@@ -806,6 +806,14 @@ caller may pick. In this panel:
   plain user its RLS returns only their own row, which is why it alone was the "No users found"
   bug. A failed RPC plus a view that returned only the caller is reported as a failure, not as
   "no one". The two reads run concurrently; a newer keystroke cancels the older search.
+- **The cached lists belong to an account.** `observeRoleSharePermission` also collects
+  `currentUser`; a different user id clears people and roles, bumps both generations and refetches
+  if the dialog is open (neither account need hold the permission, so no flip would do it). An
+  organisation joined or left mid-session shows after the dialog is next opened; roles are re-asked
+  per open unless the backend has no such function. A missing `list_shareable_recipients` is a
+  failure for a plain user (the view holds only their own row) and an empty list for an admin.
+- `friendlyError` passes the RPCs' own `Unauthorized: ...` wording through and replaces transport and
+  database text (`violates`, `constraint`, `relation "`, `row-level security`, ...) with a fallback.
 - Failures in the share dialog go to `shareDialogError`, shown **inside** the dialog;
   `errorMessage` renders behind the modal.
 
