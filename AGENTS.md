@@ -784,8 +784,32 @@ What did NOT become everyone's is sharing with a **role**. `share_secret` gated 
 on `can_manage_secret` alone, i.e. any owner could share with any global role - including
 `user`, which is a descendant of every role and therefore means "everyone" (see
 `20260802010000`'s own header). That was survivable only while non-admins could not open this
-panel. It now requires `secret.share.role`, enforced in the RPC and mirrored here by
-`SecretManagerState.canShareWithRoles`, which hides the share dialog's Roles tab.
+panel. It then required `secret.share.role`, enforced in the RPC.
+
+**Since BossConsole `20261215120000` (Dec 2026) the rule is narrower than "admins only":**
+any member may share with a role of a *vetted organisation they belong to* (its holders are
+that organisation's members, so it never fans out deployment-wide); every other role, and the
+system or open-join organisations, still need `secret.share.role`. `share_secret` enforces it
+(`secret_share_role_allowed`), and `list_shareable_secret_roles` returns exactly the roles the
+caller may pick. In this panel:
+
+- `SecretManagerState.showRolesTab` (the permission, or any offered role) and
+  `canShareWithRole(roleId)` (the permission, or an offered id) are **presentation and defence
+  in depth only**. The RPC is the boundary.
+- A permission flip clears `availableRoles`, bumps `rolesRequestGeneration` and refetches if the
+  dialog is open, so a revocation never leaves the global list offered, and an answer for the
+  old permission that lands late is dropped. Mutation-checked: `canShareWithRole = canShareWithRoles || true`
+  fails *a role the server did not offer is still refused* and *a revoked permission drops the
+  global roles it loaded*.
+- **People** come from `list_shareable_recipients` (vetted-org teammates) merged with
+  `users_with_roles`. The view is kept because an admin reads every account through it; for a
+  plain user its RLS returns only their own row, which is why it alone was the "No users found"
+  bug. A failed RPC plus a view that returned only the caller is reported as a failure, not as
+  "no one". The two reads run concurrently; a newer keystroke cancels the older search.
+- Failures in the share dialog go to `shareDialogError`, shown **inside** the dialog;
+  `errorMessage` renders behind the modal.
+
+The notes below describe the original permission flag and still apply to it.
 
 Three things about that flag:
 
@@ -813,10 +837,10 @@ from `lifecycle.doOnDestroy`, which cancels the collector and clears the secrets
 this before because every other launch here terminates - so if you add a second collector,
 cancel it in `dispose()` too.
 
-`loadAvailableRoles()` is gated on the same flag: a user who will never see the Roles tab should
-not pay a round-trip for its contents on every share-dialog open. The `roles` table is readable
-by any authenticated user ("Anyone can view roles" RLS plus a table grant), so this is a cost
-question, not an error-banner one - checked rather than assumed.
+`loadAvailableRoles()` now runs for everyone (members have their organisations' roles). Only the
+fallback read of the full `roles` table, on a backend without `list_shareable_secret_roles`, is
+gated on the flag. Without the permission, an empty answer is cached only when the function is
+missing (HTTP 404); a transient failure is asked again on the next dialog open.
 
 **But the gate cannot be a plain "fetch on dialog open" check**, because the Tab appears the
 instant the flag flips. A claim landing while the dialog is already open would otherwise present

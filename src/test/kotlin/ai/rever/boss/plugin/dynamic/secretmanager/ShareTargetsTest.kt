@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -200,10 +201,11 @@ class ShareTargetsTest {
         advanceUntilIdle()
 
         vm.searchUsersForSharing("er")
+        advanceTimeBy(50) // "er" is in flight (2 s) when "erin" is typed
         vm.searchUsersForSharing("erin")
         advanceUntilIdle()
 
-        assertEquals(2, supabase.recipientParams.count { "\"er" in it })
+        assertTrue(supabase.recipientParams.any { "\"er\"" in it }, "precondition: the older search was sent")
         assertFalse(vm.state.isLoadingUsers)
         assertEquals(listOf("u3"), vm.state.availableUsers.map { it.id })
     }
@@ -253,6 +255,133 @@ class ShareTargetsTest {
         assertEquals("acme_engineering", presentShareTarget(share, null).label, "falls back to the stored name")
     }
 
+    // ---- review follow-ups (PR #40 bot review, 15 Dec) ----
+
+    /** A revocation must close the gate: no Roles tab built from the old global list, and no share to it. */
+    @Test
+    fun `a revoked permission drops the global roles it loaded`() = runTest {
+        val auth = MutableAuth(setOf(PERMISSION_SHARE_WITH_ROLE))
+        val roles = RolesBackend(auth)
+        val shares = RecordingShares()
+        val vm = viewModelWith(this, roles, shares, auth)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+        assertEquals(listOf("g1", "r1"), vm.state.availableRoles.map { it.id }, "precondition: every role")
+
+        auth.set(emptySet())
+        advanceUntilIdle()
+
+        assertEquals(listOf("r1"), vm.state.availableRoles.map { it.id })
+        assertFalse(vm.state.canShareWithRole("g1"))
+        vm.shareSecret(ShareSecretRequestData(secretId = "s1", targetRoleId = "g1"))
+        advanceUntilIdle()
+        assertEquals(0, shares.shares.size, "the client gate refuses the previously offered global role")
+    }
+
+    /** A grant landing while the org-only fetch is in flight must not leave the narrower list seated. */
+    @Test
+    fun `a permission landing mid-fetch ends with the permission's list`() = runTest {
+        val auth = MutableAuth(emptySet())
+        val roles = RolesBackend(auth, latencyWithout = 1_000L)
+        val vm = viewModelWith(this, roles, RecordingShares(), auth)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        advanceTimeBy(100)
+        auth.set(setOf(PERMISSION_SHARE_WITH_ROLE))
+        advanceUntilIdle()
+
+        assertEquals(listOf("g1", "r1"), vm.state.availableRoles.map { it.id })
+        assertFalse(vm.state.isLoadingRoles)
+    }
+
+    /** For a plain user the view answers with only themselves; a failed RPC is then an error, not "no one". */
+    @Test
+    fun `a failed teammate RPC is an error even though the view answered`() = runTest {
+        val supabase = ScriptedSupabase(recipients = null, directory = """[{"id":"me","email":"me@example.com"}]""")
+        val vm = viewModel(this, supabase)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+
+        assertEquals("Couldn't search people right now. Check your connection and try again.", vm.state.shareDialogError)
+    }
+
+    @Test
+    fun `a success-false reply's reason is kept`() {
+        assertEquals("Not authenticated", ShareTargets.failureReason("""{"success":false,"error":"Not authenticated"}"""))
+        assertNull(ShareTargets.failureReason("""{"success":true,"data":[]}"""))
+    }
+
+    @Test
+    fun `wildcards in a search are literal and only real transport noise is hidden`() {
+        assertEquals("%50\\%\\_off%", ShareTargets.ilikeContains("50%_off"))
+        val fallback = "Couldn't share. Try again."
+        assertEquals("You can share with at most 500 people", ShareTargets.friendlyError("You can share with at most 500 people", fallback))
+        assertTrue(ShareTargets.isMissingFunction("rpc(x): Supabase request failed (HTTP 404)"))
+        assertFalse(ShareTargets.isMissingFunction("rpc(x): Supabase request failed (HTTP 500)"))
+    }
+
+    @Test
+    fun `a transient roles failure is asked again on the next open`() = runTest {
+        val auth = MutableAuth(emptySet())
+        val roles = RolesBackend(auth, failWith = "rpc(list_shareable_secret_roles): Supabase request failed (HTTP 500)")
+        val vm = viewModelWith(this, roles, RecordingShares(), auth)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+        vm.hideShareDialog()
+        roles.failWith = null
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+
+        assertEquals(2, roles.rpcCalls)
+        assertEquals(listOf("r1"), vm.state.availableRoles.map { it.id })
+    }
+
+    private fun viewModelWith(test: TestScope, supabase: SupabaseDataProvider, secrets: SecretDataProvider, auth: AuthDataProvider) =
+        SecretManagerViewModel(
+            secretDataProvider = secrets,
+            supabaseDataProvider = supabase,
+            pluginStoreApiKeyProvider = null,
+            scope = TestScope(StandardTestDispatcher(test.testScheduler)),
+            authDataProvider = auth,
+        ).also { it.initialize() }
+
+    /** The roles RPC as BossConsole 20261215120000 answers it: every role with the permission, else the caller's org roles. */
+    private class RolesBackend(
+        private val auth: AuthDataProvider,
+        private val latencyWithout: Long = 0L,
+        var failWith: String? = null,
+    ) : SupabaseDataProvider {
+        var rpcCalls = 0
+        override suspend fun select(table: String, columns: String, filters: List<QueryFilter>, range: QueryRange?): Result<String> =
+            Result.success("[]")
+
+        override suspend fun rpc(function: String, parameters: String): Result<String> {
+            if (function != ShareTargets.ROLES_RPC) return Result.success("""{"success":true,"data":[]}""")
+            rpcCalls++
+            failWith?.let { return Result.failure(IllegalStateException(it)) }
+            val all = auth.hasPermission(PERMISSION_SHARE_WITH_ROLE)
+            if (!all) kotlinx.coroutines.delay(latencyWithout)
+            return Result.success(
+                if (all) """{"success":true,"all_roles":true,"data":[{"id":"g1","name":"user"},{"id":"r1","name":"Member","org_name":"Risa"}]}"""
+                else """{"success":true,"all_roles":false,"data":[{"id":"r1","name":"Member","org_name":"Risa"}]}""",
+            )
+        }
+    }
+
+    private class MutableAuth(perms: Set<String>) : AuthDataProvider {
+        override val currentUser: StateFlow<UserData?> =
+            MutableStateFlow(UserData("me", "me@example.com", null, null, listOf("user"), 0L))
+        override val isAdmin: StateFlow<Boolean> = MutableStateFlow(false)
+        private val permsFlow = MutableStateFlow(perms)
+        override val userPermissions: StateFlow<Set<String>> = permsFlow
+        fun set(p: Set<String>) { permsFlow.value = p }
+        override fun hasPermission(permission: String): Boolean = permission in permsFlow.value
+        override fun hasAnyPermission(vararg permissions: String): Boolean = permissions.any { hasPermission(it) }
+    }
+
     // ---------------------------------------------------------------------------------
 
     private fun viewModel(
@@ -298,7 +427,7 @@ class ShareTargetsTest {
                 ShareTargets.ROLES_RPC -> roles
                 else -> null
             }
-            return body?.let { Result.success(it) } ?: Result.failure(IllegalStateException("404 function not found"))
+            return body?.let { Result.success(it) } ?: Result.failure(IllegalStateException("rpc($function): Supabase request failed (HTTP 404)"))
         }
     }
 

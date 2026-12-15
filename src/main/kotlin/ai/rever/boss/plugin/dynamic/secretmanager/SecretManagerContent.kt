@@ -31,11 +31,11 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -2278,49 +2278,49 @@ private fun ShareSecretDialog(
                     } else {
                       // Capped and scrollable: uncapped, three or more shares pushed the
                       // Done button out of the 500dp dialog (live-tested 2026-12-15).
-                      Column(modifier = Modifier.heightIn(max = 104.dp).verticalScroll(rememberScrollState())) {
-                        shares.forEach { share ->
-                            val presentation = presentShareTarget(share, shareTargets[share.shareId], availableRoles)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(BossThemeColors.BackgroundColor, RoundedCornerShape(4.dp))
-                                    .padding(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column {
-                                    Text(
-                                        presentation.label,
-                                        color = BossThemeColors.TextPrimary,
-                                        style = SecretPanelType.meta
-                                    )
-                                    Text(
-                                        presentation.kind,
-                                        color = BossThemeColors.TextSecondary,
-                                        style = SecretPanelType.micro
-                                    )
-                                }
-                                if (presentation.canRevoke) {
-                                    IconButton(
-                                        onClick = {
-                                            onRevoke(share.sharedWithUserId, share.sharedWithRoleId)
-                                        },
-                                        modifier = Modifier.size(24.dp),
-                                        enabled = !isLoading
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Close,
-                                            contentDescription = "Revoke",
-                                            tint = BossThemeColors.ErrorColor,
-                                            modifier = Modifier.size(16.dp)
+                        Column(modifier = Modifier.heightIn(max = 104.dp).verticalScroll(rememberScrollState())) {
+                            shares.forEach { share ->
+                                val presentation = presentShareTarget(share, shareTargets[share.shareId], availableRoles)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(BossThemeColors.BackgroundColor, RoundedCornerShape(4.dp))
+                                        .padding(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column {
+                                        Text(
+                                            presentation.label,
+                                            color = BossThemeColors.TextPrimary,
+                                            style = SecretPanelType.meta
+                                        )
+                                        Text(
+                                            presentation.kind,
+                                            color = BossThemeColors.TextSecondary,
+                                            style = SecretPanelType.micro
                                         )
                                     }
+                                    if (presentation.canRevoke) {
+                                        IconButton(
+                                            onClick = {
+                                                onRevoke(share.sharedWithUserId, share.sharedWithRoleId)
+                                            },
+                                            modifier = Modifier.size(24.dp),
+                                            enabled = !isLoading
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Close,
+                                                contentDescription = "Revoke",
+                                                tint = BossThemeColors.ErrorColor,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
                                 }
+                                Spacer(modifier = Modifier.height(4.dp))
                             }
-                            Spacer(modifier = Modifier.height(4.dp))
                         }
-                      }
                     }
 
                     Spacer(modifier = Modifier.height(16.dp))
@@ -2424,8 +2424,8 @@ private fun ShareSecretDialog(
                         val usersListState = rememberLazyListState()
                         if (availableUsers.isEmpty() && error == null) {
                             Text(
-                                if (searchQuery.isBlank()) "No teammates yet. People in your organisations appear here."
-                                else "No one in your organisations matches \"${searchQuery.trim()}\".",
+                                if (searchQuery.isBlank()) "No one to share with yet. People in your organisations appear here."
+                                else "No one matches \"${searchQuery.trim()}\".",
                                 color = BossThemeColors.TextSecondary,
                                 style = SecretPanelType.meta,
                                 modifier = Modifier.padding(8.dp)

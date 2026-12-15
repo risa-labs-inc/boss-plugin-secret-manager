@@ -18,6 +18,7 @@ import androidx.compose.ui.text.AnnotatedString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
@@ -93,6 +94,8 @@ class SecretManagerViewModel(
     private var secretsRequestGeneration = 0L
     private var shareRequestGeneration = 0L
     private var usersRequestGeneration = 0L
+    private var rolesRequestGeneration = 0L
+    private var usersSearchJob: Job? = null
 
     /**
      * The permission collector, which is the only launch here that never completes.
@@ -189,8 +192,13 @@ class SecretManagerViewModel(
                     // assume exactly what the collector exists to deny.
                     // The list depends on the permission (own organisations' roles vs every
                     // role), so a flip invalidates whatever was loaded.
+                    // Cleared too: after a revocation the old (global) list must not keep the
+                    // Roles tab open or pass canShareWithRole. The generation bump drops any
+                    // fetch already in flight under the old permission.
                     rolesLoaded = false
-                    if (canShare && state.showShareDialog && !state.isLoadingRoles) {
+                    rolesRequestGeneration++
+                    state = state.copy(availableRoles = emptyList(), isLoadingRoles = false)
+                    if (state.showShareDialog) {
                         loadAvailableRoles()
                     }
                 }
@@ -212,6 +220,8 @@ class SecretManagerViewModel(
         prepareDefinitionGeneration++
         permissionJob?.cancel()
         permissionJob = null
+        usersSearchJob?.cancel()
+        usersSearchJob = null
         loadJob?.cancel()
         searchJob?.cancel()
         backupJob?.cancel()
@@ -1174,15 +1184,21 @@ class SecretManagerViewModel(
         // answer for "er" lands after the one for "erin" and shows the wrong people.
         val generation = ++usersRequestGeneration
 
-        scope.launch {
+        usersSearchJob?.cancel()
+        usersSearchJob = scope.launch {
             val startedAt = System.nanoTime()
-            val recipients = provider.rpc(ShareTargets.RECIPIENTS_RPC, ShareTargets.recipientsParams(q))
-            val directory = provider.select(
-                table = "users_with_roles",
-                columns = "id,email",
-                filters = if (q.isEmpty()) emptyList() else listOf(QueryFilter("email", FilterOperator.ILIKE, "%$q%")),
-                range = QueryRange(0, ShareTargets.PAGE - 1L)
-            )
+            // Independent reads, asked together: one round trip per keystroke, not two.
+            val recipientsCall = async { provider.rpc(ShareTargets.RECIPIENTS_RPC, ShareTargets.recipientsParams(q)) }
+            val directoryCall = async {
+                provider.select(
+                    table = "users_with_roles",
+                    columns = "id,email",
+                    filters = if (q.isEmpty()) emptyList() else listOf(QueryFilter("email", FilterOperator.ILIKE, ShareTargets.ilikeContains(q))),
+                    range = QueryRange(0, ShareTargets.PAGE - 1L)
+                )
+            }
+            val recipients = recipientsCall.await()
+            val directory = directoryCall.await()
             val users = ShareTargets.mergeUsers(
                 recipients = recipients.getOrNull()?.let(ShareTargets::parseRecipients),
                 directory = directory.getOrNull()?.let(ShareTargets::parseDirectory),
@@ -1191,6 +1207,7 @@ class SecretManagerViewModel(
             if (generation != usersRequestGeneration) return@launch
             if (users == null) {
                 val error = recipients.exceptionOrNull()?.message
+                    ?: recipients.getOrNull()?.let(ShareTargets::failureReason)
                     ?: directory.exceptionOrNull()?.message
                     ?: "Couldn't search users."
                 logTiming("share users", elapsedMsSince(startedAt), error, failed = true)
@@ -1222,10 +1239,15 @@ class SecretManagerViewModel(
             return
         }
         state = state.copy(isLoadingRoles = true)
+        // The list depends on the permission: an answer that lands after the permission
+        // flipped belongs to the old one and is dropped (observeRoleSharePermission bumps this).
+        val generation = ++rolesRequestGeneration
 
         scope.launch {
             val startedAt = System.nanoTime()
-            val shareable = provider.rpc(ShareTargets.ROLES_RPC, "{}").getOrNull()?.let(ShareTargets::parseShareableRoles)
+            val reply = provider.rpc(ShareTargets.ROLES_RPC, "{}")
+            if (generation != rolesRequestGeneration) return@launch
+            val shareable = reply.getOrNull()?.let(ShareTargets::parseShareableRoles)
             if (shareable != null) {
                 logTiming("rpc(${ShareTargets.ROLES_RPC})", elapsedMsSince(startedAt), "${shareable.size} roles")
                 rolesLoaded = true
@@ -1233,21 +1255,26 @@ class SecretManagerViewModel(
                 return@launch
             }
             if (!state.canShareWithRoles) {
-                // Older backend and no permission: nothing this user could share with.
-                rolesLoaded = true
+                // No permission: nothing else this user could share with. Cached only when the
+                // backend has no such function (an older deployment); a transient failure stays
+                // uncached so the next dialog open asks again.
+                rolesLoaded = ShareTargets.isMissingFunction(reply.exceptionOrNull()?.message)
                 state = state.copy(availableRoles = emptyList(), isLoadingRoles = false)
                 return@launch
             }
             provider.select(table = "roles", columns = "id,name,description")
                 .onSuccess { jsonStr ->
+                    if (generation != rolesRequestGeneration) return@onSuccess
                     val roles = json.decodeFromString<List<ShareRoleRow>>(jsonStr)
                     logTiming("select(roles)", elapsedMsSince(startedAt), "${roles.size} roles")
                     rolesLoaded = true
                     state = state.copy(availableRoles = roles, isLoadingRoles = false)
                 }.onFailure { exception ->
+                    if (generation != rolesRequestGeneration) return@onFailure
                     val error = exception.message ?: "Unknown error"
                     logTiming("select(roles)", elapsedMsSince(startedAt), error, failed = true)
-                    state = state.copy(isLoadingRoles = false, errorMessage = error)
+                    state = state.copy(isLoadingRoles = false)
+                    shareFailure(ShareTargets.friendlyError(error, "Couldn't load roles. Try again."))
                 }
         }
     }

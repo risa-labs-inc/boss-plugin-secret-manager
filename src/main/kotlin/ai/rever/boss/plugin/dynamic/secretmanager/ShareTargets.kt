@@ -73,7 +73,9 @@ internal object ShareTargets {
         selfId: String?,
         limit: Int = PAGE,
     ): List<ShareUserRow>? {
-        if (recipients == null && directory == null) return null
+        // For a plain user the view always answers, with only their own row: a failed teammate
+        // RPC plus that is "couldn't ask", not "no one" (the original bug's symptom, reworded).
+        if (recipients == null && directory.orEmpty().none { it.id != selfId }) return null
         val seen = HashSet<String>()
         return (recipients.orEmpty() + directory.orEmpty())
             .filter { it.id != selfId && seen.add(it.id) }
@@ -91,7 +93,7 @@ internal object ShareTargets {
         val lower = m.lowercase()
         return when {
             m.isEmpty() -> fallback
-            "not authenticated" in lower || "jwt" in lower || "http 401" in lower || ("session" in lower && "expired" in lower) ->
+            "not authenticated" in lower || "jwt expired" in lower || "http 401" in lower || ("session" in lower && "expired" in lower) ->
                 SESSION_EXPIRED
             TECHNICAL.containsMatchIn(m) -> fallback
             else -> m.removePrefix("Unauthorized:").trim().replaceFirstChar { it.uppercase() }
@@ -101,9 +103,26 @@ internal object ShareTargets {
     const val SESSION_EXPIRED = "Your BOSS session has expired. Sign in again, then retry."
 
     private val TECHNICAL = Regex(
-        """rpc\(|HTTP \d{3}|\b[45]\d{2}\b|PGRST|function|Supabase|Exception|timed? ?out|Unable to resolve|Connection|ECONN|socket""",
+        """rpc\(|select\(|HTTP \d{3}|PGRST\d+|Supabase request|Exception|Request timeout|timed out|Unable to resolve|Connection refused|ECONN|socket""",
         RegexOption.IGNORE_CASE,
     )
+
+    /** A `{success:false, error}` reply's reason, so the dialog can say it. */
+    fun failureReason(body: String): String? {
+        val root = runCatching { json.parseToJsonElement(body) }.getOrNull() as? JsonObject ?: return null
+        if ((root["success"] as? JsonPrimitive)?.booleanOrNull != false) return null
+        return root.str("error") ?: root.str("message")
+    }
+
+    /** PostgREST's "no such function" (an older backend), as opposed to a transient failure. */
+    fun isMissingFunction(message: String?): Boolean {
+        val m = message?.lowercase() ?: return false
+        return "http 404" in m || "pgrst202" in m || "could not find the function" in m
+    }
+
+    /** `%q%` for ILIKE with the user's own `%`, `_` and `\` taken literally. */
+    fun ilikeContains(q: String): String =
+        "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
     private fun successData(body: String): JsonArray? {
         val root = runCatching { json.parseToJsonElement(body) }.getOrNull() as? JsonObject ?: return null
