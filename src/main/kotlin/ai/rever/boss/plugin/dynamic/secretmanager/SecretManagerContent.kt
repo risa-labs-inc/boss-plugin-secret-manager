@@ -550,7 +550,7 @@ private fun SecretManagerView(
             shareTargets = state.secretShareTargets,
             availableUsers = state.availableUsers,
             availableRoles = state.availableRoles,
-            canShareWithRoles = state.canShareWithRoles,
+            canShareWithRoles = state.showRolesTab,
             onShare = { viewModel.shareSecret(it) },
             onRevoke = { userId, roleId ->
                 viewModel.unshareSecret(state.selectedSecret.id, userId, roleId)
@@ -2330,11 +2330,10 @@ private fun ShareSecretDialog(
                         onClick = { tabSelection = 0 },
                         text = { Text("Users", style = SecretPanelType.meta) }
                     )
-                    // Hidden without `secret.share.role`. A role share reaches every
-                    // holder of that role, and `user` is a descendant of every role, so
-                    // this tab is the one control in the panel that can publish a
-                    // credential deployment-wide. share_secret refuses it server-side
-                    // either way; this keeps a button that cannot work off the screen.
+                    // Shown when the server offers any role: everyone gets their own
+                    // organisations' roles; only `secret.share.role` holders get global
+                    // ones, which fan out deployment-wide. share_secret enforces the same
+                    // rule server-side; this keeps a button that cannot work off the screen.
                     if (canShareWithRoles) {
                         Tab(
                             selected = selectedTab == 1,
@@ -2479,7 +2478,7 @@ private fun ShareSecretDialog(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column {
                                     Text(
-                                        role.name,
+                                        role.orgName?.let { "${role.name} · $it" } ?: role.name,
                                         color = BossThemeColors.TextPrimary,
                                         style = SecretPanelType.meta
                                     )

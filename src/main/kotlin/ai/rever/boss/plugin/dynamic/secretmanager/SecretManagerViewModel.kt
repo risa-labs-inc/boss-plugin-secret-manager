@@ -49,7 +49,13 @@ internal const val PERMISSION_SHARE_WITH_ROLE = "secret.share.role"
 data class ShareUserRow(val id: String, val email: String)
 
 @Serializable
-data class ShareRoleRow(val id: String, val name: String, val description: String? = null)
+data class ShareRoleRow(
+    val id: String,
+    val name: String,
+    val description: String? = null,
+    /** The organisation an organisation role belongs to; null for a global role. */
+    val orgName: String? = null,
+)
 
 /**
  * ViewModel for Secret Manager panel.
@@ -180,7 +186,10 @@ class SecretManagerViewModel(
                     // recoverable only by reopening the dialog, with nothing to say so.
                     // Gating the fetch on "the flag settles before any dialog opens" would
                     // assume exactly what the collector exists to deny.
-                    if (canShare && state.showShareDialog && !rolesLoaded && !state.isLoadingRoles) {
+                    // The list depends on the permission (own organisations' roles vs every
+                    // role), so a flip invalidates whatever was loaded.
+                    rolesLoaded = false
+                    if (canShare && state.showShareDialog && !state.isLoadingRoles) {
                         loadAvailableRoles()
                     }
                 }
@@ -817,12 +826,11 @@ class SecretManagerViewModel(
         if ((!usersLoaded || usersListFiltered) && !state.isLoadingUsers) {
             loadAvailableUsers()
         }
-        // Not fetched for a user who will never see the Roles tab. This is only the
-        // steady-state check: a flag that flips while the dialog is already open is handled
-        // by observeRoleSharePermission, which kicks the fetch itself. (An earlier version of
-        // this comment claimed the flag always settles before a dialog can open, which is
-        // exactly what the collector exists to deny.)
-        if (state.canShareWithRoles && !rolesLoaded && !state.isLoadingRoles) {
+        // Fetched for everyone: any member may share with their own organisations' roles
+        // (BossConsole 20261215120000), so the Roles tab no longer depends on the global
+        // permission alone. A permission flipping while the dialog is open re-fetches in
+        // observeRoleSharePermission, because it widens the list to every role.
+        if (!rolesLoaded && !state.isLoadingRoles) {
             loadAvailableRoles()
         }
     }
@@ -1085,13 +1093,14 @@ class SecretManagerViewModel(
         // Defence in depth. `share_secret` refuses an ungranted role target server-side and
         // the dialog is the only caller, but that makes the invariant rest on the UI being
         // the sole entry point. Checked here so it holds for any future caller too.
-        if (request.targetRoleId != null && !state.canShareWithRoles) {
+        val roleId = request.targetRoleId
+        if (roleId != null && !state.canShareWithRole(roleId)) {
             // Log and return without touching state. `errorMessage` renders in the panel
             // body *behind* the modal, so the user would see nothing now and an error page
             // after closing; and clearing isOperationInProgress here would stomp a flag this
             // call never set, killing the spinner of a genuinely in-flight operation.
-            // Unreachable from the UI (the tab is hidden) - this exists for a future caller.
-            logger.warn(LogCategory.SYSTEM, "Refusing a role share without $PERMISSION_SHARE_WITH_ROLE")
+            // Unreachable from the UI (only offered roles are listed) - this exists for a future caller.
+            logger.warn(LogCategory.SYSTEM, "Refusing a role share outside the offered roles without $PERMISSION_SHARE_WITH_ROLE")
             return
         }
 
@@ -1137,91 +1146,95 @@ class SecretManagerViewModel(
         }
     }
 
-    fun loadAvailableUsers() {
+    fun loadAvailableUsers() = fetchShareUsers(query = null)
+
+    fun searchUsersForSharing(query: String) = fetchShareUsers(query)
+
+    /**
+     * Teammates from `list_shareable_recipients`, merged with `users_with_roles` (which an
+     * admin can read in full and a plain user only for their own row). Using the view
+     * alone was the "No users found" bug for every non-admin. See [ShareTargets].
+     */
+    private fun fetchShareUsers(query: String?) {
+        val provider = supabaseDataProvider
+        if (provider == null) {
+            state = state.copy(isLoadingUsers = false)
+            return
+        }
         state = state.copy(isLoadingUsers = true)
+        val q = query?.trim().orEmpty()
 
         scope.launch {
             val startedAt = System.nanoTime()
-            val result = supabaseDataProvider?.select(
+            val recipients = provider.rpc(ShareTargets.RECIPIENTS_RPC, ShareTargets.recipientsParams(q))
+            val directory = provider.select(
                 table = "users_with_roles",
                 columns = "id,email",
-                range = QueryRange(0, 9)
+                filters = if (q.isEmpty()) emptyList() else listOf(QueryFilter("email", FilterOperator.ILIKE, "%$q%")),
+                range = QueryRange(0, ShareTargets.PAGE - 1L)
             )
-
-            result?.onSuccess { jsonStr ->
-                val users = json.decodeFromString<List<ShareUserRow>>(jsonStr)
-                logTiming("select(users_with_roles)", elapsedMsSince(startedAt), "${users.size} users")
-                usersLoaded = true
-                usersListFiltered = false
-                state = state.copy(availableUsers = users, isLoadingUsers = false)
-            }?.onFailure { exception ->
-                val error = exception.message ?: "Unknown error"
-                logTiming("select(users_with_roles)", elapsedMsSince(startedAt), error, failed = true)
-                state = state.copy(
-                    isLoadingUsers = false,
-                    errorMessage = error
-                )
+            val users = ShareTargets.mergeUsers(
+                recipients = recipients.getOrNull()?.let(ShareTargets::parseRecipients),
+                directory = directory.getOrNull()?.let(ShareTargets::parseDirectory),
+                selfId = authDataProvider?.currentUser?.value?.id,
+            )
+            if (users == null) {
+                val error = recipients.exceptionOrNull()?.message
+                    ?: directory.exceptionOrNull()?.message
+                    ?: "Couldn't search users."
+                logTiming("share users", elapsedMsSince(startedAt), error, failed = true)
+                state = state.copy(isLoadingUsers = false, errorMessage = error)
+                return@launch
             }
+            logTiming("share users", elapsedMsSince(startedAt), "${users.size} users")
+            usersLoaded = true
+            usersListFiltered = q.isNotEmpty()
+            state = state.copy(availableUsers = users, isLoadingUsers = false)
         }
     }
 
-    fun searchUsersForSharing(query: String) {
-        state = state.copy(isLoadingUsers = true)
-
-        scope.launch {
-            val startedAt = System.nanoTime()
-            val result = supabaseDataProvider?.select(
-                table = "users_with_roles",
-                columns = "id,email",
-                filters = listOf(QueryFilter("email", FilterOperator.ILIKE, "%$query%")),
-                range = QueryRange(0, 9)
-            )
-
-            result?.onSuccess { jsonStr ->
-                val users = json.decodeFromString<List<ShareUserRow>>(jsonStr)
-                logTiming("select(users_with_roles, search)", elapsedMsSince(startedAt), "${users.size} users")
-                usersLoaded = true
-                usersListFiltered = query.isNotBlank()
-                state = state.copy(availableUsers = users, isLoadingUsers = false)
-            }?.onFailure { exception ->
-                val error = exception.message ?: "Unknown error"
-                logTiming("select(users_with_roles, search)", elapsedMsSince(startedAt), error, failed = true)
-                state = state.copy(
-                    isLoadingUsers = false,
-                    errorMessage = error
-                )
-            }
-        }
-    }
-
+    /**
+     * Roles the caller may share with: their organisations' roles for anyone, every role for
+     * a `secret.share.role` holder (`list_shareable_secret_roles`). On a backend without that
+     * RPC only a permission holder gets a list, the full `roles` table as before.
+     */
     fun loadAvailableRoles() {
+        // Without this, a null supabaseDataProvider (documented optional) would leave the
+        // Roles tab spinning forever, and observeRoleSharePermission's kick is gated on
+        // !isLoadingRoles, so a later permission grant could never retry it.
+        val provider = supabaseDataProvider
+        if (provider == null) {
+            state = state.copy(isLoadingRoles = false)
+            return
+        }
         state = state.copy(isLoadingRoles = true)
 
         scope.launch {
             val startedAt = System.nanoTime()
-            val result = supabaseDataProvider?.select(table = "roles", columns = "id,name,description")
-
-            // Without this, a null supabaseDataProvider (documented optional) runs neither
-            // callback: the Roles tab spins forever, AND observeRoleSharePermission's kick is
-            // gated on !isLoadingRoles, so a later permission grant can never retry it.
-            if (result == null) {
-                state = state.copy(isLoadingRoles = false)
+            val shareable = provider.rpc(ShareTargets.ROLES_RPC, "{}").getOrNull()?.let(ShareTargets::parseShareableRoles)
+            if (shareable != null) {
+                logTiming("rpc(${ShareTargets.ROLES_RPC})", elapsedMsSince(startedAt), "${shareable.size} roles")
+                rolesLoaded = true
+                state = state.copy(availableRoles = shareable, isLoadingRoles = false)
                 return@launch
             }
-
-            result.onSuccess { jsonStr ->
-                val roles = json.decodeFromString<List<ShareRoleRow>>(jsonStr)
-                logTiming("select(roles)", elapsedMsSince(startedAt), "${roles.size} roles")
+            if (!state.canShareWithRoles) {
+                // Older backend and no permission: nothing this user could share with.
                 rolesLoaded = true
-                state = state.copy(availableRoles = roles, isLoadingRoles = false)
-            }.onFailure { exception ->
-                val error = exception.message ?: "Unknown error"
-                logTiming("select(roles)", elapsedMsSince(startedAt), error, failed = true)
-                state = state.copy(
-                    isLoadingRoles = false,
-                    errorMessage = error
-                )
+                state = state.copy(availableRoles = emptyList(), isLoadingRoles = false)
+                return@launch
             }
+            provider.select(table = "roles", columns = "id,name,description")
+                .onSuccess { jsonStr ->
+                    val roles = json.decodeFromString<List<ShareRoleRow>>(jsonStr)
+                    logTiming("select(roles)", elapsedMsSince(startedAt), "${roles.size} roles")
+                    rolesLoaded = true
+                    state = state.copy(availableRoles = roles, isLoadingRoles = false)
+                }.onFailure { exception ->
+                    val error = exception.message ?: "Unknown error"
+                    logTiming("select(roles)", elapsedMsSince(startedAt), error, failed = true)
+                    state = state.copy(isLoadingRoles = false, errorMessage = error)
+                }
         }
     }
 
@@ -1478,7 +1491,13 @@ data class SecretManagerState(
     val canAddAiProviderKey: Boolean = false,
     /** Where each provider's credential currently comes from, for add-vs-change. */
     val aiProviderSources: Map<String, CredentialSource> = emptyMap()
-)
+) {
+    /** The share dialog's Roles tab: the global permission, or any role the server offered. */
+    val showRolesTab: Boolean get() = canShareWithRoles || availableRoles.isNotEmpty()
+
+    /** A role share the dialog may send: any role with the permission, else only an offered one. */
+    fun canShareWithRole(roleId: String): Boolean = canShareWithRoles || availableRoles.any { it.id == roleId }
+}
 
 /** UI-safe projection of the API access envelope. */
 data class SecretAccessState(
