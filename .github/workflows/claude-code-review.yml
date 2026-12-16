@@ -14,3 +14,33 @@ jobs:
     uses: risa-labs-inc/BossConsole-Releases/.github/workflows/plugin-claude-review.yml@main
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+  provider-diagnostic:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check reviewer provider response without exposing credentials
+        env:
+          REVIEW_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, urllib.request, urllib.error
+          key = os.environ.get('REVIEW_API_KEY', '')
+          if not key:
+              raise SystemExit('provider diagnostic: missing key')
+          payload = json.dumps({'model':'claude-opus-5-5','max_tokens':1,'messages':[{'role':'user','content':'Hi'}]}).encode()
+          req = urllib.request.Request('https://api.anthropic.com/v1/messages', data=payload,
+              headers={'x-api-key':key,'anthropic-version':'2023-06-01','content-type':'application/json'})
+          try:
+              with urllib.request.urlopen(req, timeout=30) as reply:
+                  print('provider diagnostic: HTTP', reply.status)
+          except urllib.error.HTTPError as e:
+              body = json.loads(e.read())
+              kind = body.get('error',{}).get('type','unknown')
+              known = {'authentication_error','permission_error','not_found_error','invalid_request_error','rate_limit_error','overloaded_error','api_error'}
+              print('provider diagnostic: HTTP', e.code, 'type', kind if kind in known else 'unknown')
+              message = body.get('error',{}).get('message','').lower()
+              for label, fragments in [('billing', ['credit balance','billing']), ('model', ['model']), ('credential', ['api key','authentication']), ('rate limit', ['rate limit'])]:
+                  if any(f in message for f in fragments): print('provider diagnostic category:', label)
+              raise SystemExit(1)
+          PYTHON
