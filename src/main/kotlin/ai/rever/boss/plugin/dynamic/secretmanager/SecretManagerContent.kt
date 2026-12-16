@@ -35,6 +35,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -550,7 +551,7 @@ private fun SecretManagerView(
             shareTargets = state.secretShareTargets,
             availableUsers = state.availableUsers,
             availableRoles = state.availableRoles,
-            canShareWithRoles = state.canShareWithRoles,
+            canShareWithRoles = state.showRolesTab,
             onShare = { viewModel.shareSecret(it) },
             onRevoke = { userId, roleId ->
                 viewModel.unshareSecret(state.selectedSecret.id, userId, roleId)
@@ -562,7 +563,9 @@ private fun SecretManagerView(
             },
             isLoading = state.isOperationInProgress,
             isLoadingShares = state.isLoadingShares,
-            isLoadingUsers = state.isLoadingUsers
+            isLoadingUsers = state.isLoadingUsers,
+            error = state.shareErrors,
+            onRetryRoles = if (state.shareRolesError != null) ({ viewModel.loadAvailableRoles() }) else null,
         )
     }
 
@@ -2223,7 +2226,9 @@ private fun ShareSecretDialog(
     onSearchUsers: (String) -> Unit,
     isLoading: Boolean,
     isLoadingShares: Boolean,
-    isLoadingUsers: Boolean
+    isLoadingUsers: Boolean,
+    error: String? = null,
+    onRetryRoles: (() -> Unit)? = null,
 ) {
     var searchQuery by remember { mutableStateOf("") }
     // Clicks write `tabSelection`; every read goes through the clamped `selectedTab`.
@@ -2273,46 +2278,50 @@ private fun ShareSecretDialog(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        shares.forEach { share ->
-                            val presentation = presentShareTarget(share, shareTargets[share.shareId])
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(BossThemeColors.BackgroundColor, RoundedCornerShape(4.dp))
-                                    .padding(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column {
-                                    Text(
-                                        presentation.label,
-                                        color = BossThemeColors.TextPrimary,
-                                        style = SecretPanelType.meta
-                                    )
-                                    Text(
-                                        presentation.kind,
-                                        color = BossThemeColors.TextSecondary,
-                                        style = SecretPanelType.micro
-                                    )
-                                }
-                                if (presentation.canRevoke) {
-                                    IconButton(
-                                        onClick = {
-                                            onRevoke(share.sharedWithUserId, share.sharedWithRoleId)
-                                        },
-                                        modifier = Modifier.size(24.dp),
-                                        enabled = !isLoading
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Close,
-                                            contentDescription = "Revoke",
-                                            tint = BossThemeColors.ErrorColor,
-                                            modifier = Modifier.size(16.dp)
+                        // Capped and scrollable: uncapped, three or more shares pushed the
+                        // Done button out of the 500dp dialog (live-tested 2026-12-15).
+                        Column(modifier = Modifier.heightIn(max = 104.dp).verticalScroll(rememberScrollState())) {
+                            shares.forEach { share ->
+                                val presentation = presentShareTarget(share, shareTargets[share.shareId], availableRoles)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(BossThemeColors.BackgroundColor, RoundedCornerShape(4.dp))
+                                        .padding(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column {
+                                        Text(
+                                            presentation.label,
+                                            color = BossThemeColors.TextPrimary,
+                                            style = SecretPanelType.meta
+                                        )
+                                        Text(
+                                            presentation.kind,
+                                            color = BossThemeColors.TextSecondary,
+                                            style = SecretPanelType.micro
                                         )
                                     }
+                                    if (presentation.canRevoke) {
+                                        IconButton(
+                                            onClick = {
+                                                onRevoke(share.sharedWithUserId, share.sharedWithRoleId)
+                                            },
+                                            modifier = Modifier.size(24.dp),
+                                            enabled = !isLoading
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Close,
+                                                contentDescription = "Revoke",
+                                                tint = BossThemeColors.ErrorColor,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
                                 }
+                                Spacer(modifier = Modifier.height(4.dp))
                             }
-                            Spacer(modifier = Modifier.height(4.dp))
                         }
                     }
 
@@ -2330,11 +2339,10 @@ private fun ShareSecretDialog(
                         onClick = { tabSelection = 0 },
                         text = { Text("Users", style = SecretPanelType.meta) }
                     )
-                    // Hidden without `secret.share.role`. A role share reaches every
-                    // holder of that role, and `user` is a descendant of every role, so
-                    // this tab is the one control in the panel that can publish a
-                    // credential deployment-wide. share_secret refuses it server-side
-                    // either way; this keeps a button that cannot work off the screen.
+                    // Shown when the server offers any role: everyone gets their own
+                    // organisations' roles; only `secret.share.role` holders get global
+                    // ones, which fan out deployment-wide. share_secret enforces the same
+                    // rule server-side; this keeps a button that cannot work off the screen.
                     if (canShareWithRoles) {
                         Tab(
                             selected = selectedTab == 1,
@@ -2345,6 +2353,23 @@ private fun ShareSecretDialog(
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
+
+                if (error != null) {
+                    // In the dialog, where the person is looking: the panel's own error
+                    // renders behind the modal.
+                    Text(
+                        error,
+                        color = BossThemeColors.ErrorColor,
+                        style = SecretPanelType.meta,
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                    )
+                }
+
+                if (onRetryRoles != null) {
+                    TextButton(onClick = onRetryRoles) {
+                        Text("Retry roles", style = SecretPanelType.meta)
+                    }
+                }
 
                 if (selectedTab == 0) {
                     // User search
@@ -2405,10 +2430,20 @@ private fun ShareSecretDialog(
                         }
                     } else {
                         val usersListState = rememberLazyListState()
+                        if (availableUsers.isEmpty() && error == null) {
+                            Text(
+                                if (searchQuery.isBlank()) "No one to share with yet. People in your organisations appear here."
+                                else "No one matches \"${searchQuery.trim()}\".",
+                                color = BossThemeColors.TextSecondary,
+                                style = SecretPanelType.meta,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
                         LazyColumn(
                             state = usersListState,
                             modifier = Modifier
-                                .height(150.dp)
+                                .weight(1f, fill = false)
+                                .heightIn(max = 150.dp)
                                 .lazyListScrollbar(
                                     listState = usersListState,
                                     direction = Orientation.Vertical,
@@ -2450,7 +2485,8 @@ private fun ShareSecretDialog(
                     LazyColumn(
                         state = rolesListState,
                         modifier = Modifier
-                            .height(150.dp)
+                            .weight(1f, fill = false)
+                            .heightIn(max = 150.dp)
                             .lazyListScrollbar(
                                 listState = rolesListState,
                                 direction = Orientation.Vertical,
@@ -2479,7 +2515,7 @@ private fun ShareSecretDialog(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column {
                                     Text(
-                                        role.name,
+                                        role.displayName,
                                         color = BossThemeColors.TextPrimary,
                                         style = SecretPanelType.meta
                                     )
@@ -2525,12 +2561,19 @@ internal data class ShareTargetPresentation(
 internal fun presentShareTarget(
     share: SecretShareData,
     organization: SecretShareTargetState?,
+    offeredRoles: List<ShareRoleRow> = emptyList(),
 ): ShareTargetPresentation =
     when {
         share.sharedWithUserId != null ->
             ShareTargetPresentation(share.sharedWithUserEmail ?: requireNotNull(share.sharedWithUserId), "User", true)
-        share.sharedWithRoleId != null ->
-            ShareTargetPresentation(share.sharedWithRoleName ?: requireNotNull(share.sharedWithRoleId), "Role", true)
+        share.sharedWithRoleId != null -> {
+            // The same words as the Roles tab ("Engineering · Acme Health"), not the internal
+            // name ("acme_engineering") the share row carries.
+            val offered = offeredRoles.firstOrNull { it.id == share.sharedWithRoleId }
+            val label = offered?.displayName
+                ?: share.sharedWithRoleName ?: requireNotNull(share.sharedWithRoleId)
+            ShareTargetPresentation(label, "Role", true)
+        }
         organization?.orgId != null ->
             // UnshareSecretRequestData has no organisation target yet. Rendering a destructive
             // button would submit an all-null target and can never revoke the row correctly.
