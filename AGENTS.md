@@ -810,7 +810,10 @@ caller may pick. In this panel:
   `currentUser`; a different user id clears people and roles, bumps both generations and refetches
   if the dialog is open (neither account need hold the permission, so no flip would do it). An
   organisation joined or left mid-session shows after the dialog is next opened; roles are re-asked
-  per open unless the backend has no such function. A missing `list_shareable_recipients` is a
+  per open, including successful empty results, unless an ordinary member has already received
+  a missing-function compatibility result. Opening clears old actionable roles during refresh;
+  closing invalidates unfinished role requests so an earlier opening cannot refill the next one.
+  A missing `list_shareable_recipients` is a
   failure for a plain user (the view holds only their own row) and an empty list for an admin.
 - `friendlyError` passes the RPCs' own `Unauthorized: ...` wording through and replaces transport and
   database text (`violates`, `constraint`, `relation "`, `row-level security`, ...) with a fallback.

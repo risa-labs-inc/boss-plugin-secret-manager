@@ -147,7 +147,9 @@ class SecretManagerViewModel(
 
     // Lazy-load guards for share-dialog data and the API-key permission check
     private var usersLoaded = false
-    private var rolesLoaded = false
+    // Only an ordinary member's missing-RPC compatibility result survives dialog reopen.
+    // Successful role lists depend on organisation membership, which can change mid-session.
+    private var rolesRpcMissing = false
     // The account the cached share-dialog lists belong to (see observeRoleSharePermission)
     private var observedUserId: String? = null
     // True while availableUsers holds a search-filtered subset rather than the full list
@@ -209,7 +211,7 @@ class SecretManagerViewModel(
                     usersListFiltered = false
                     usersRequestGeneration++
                     usersSearchJob?.cancel()
-                    rolesLoaded = false
+                    rolesRpcMissing = false
                     rolesRequestGeneration++
                     state = state.copy(
                         availableUsers = emptyList(),
@@ -237,7 +239,7 @@ class SecretManagerViewModel(
                     // Cleared too: after a revocation the old (global) list must not keep the
                     // Roles tab open or pass canShareWithRole. The generation bump drops any
                     // fetch already in flight under the old permission.
-                    rolesLoaded = false
+                    rolesRpcMissing = false
                     rolesRequestGeneration++
                     state = state.copy(availableRoles = emptyList(), isLoadingRoles = false, shareRolesError = null)
                     if (state.showShareDialog) {
@@ -875,23 +877,25 @@ class SecretManagerViewModel(
             shareRolesError = null,
         )
         loadSecretShares(secret.id)
-        // Share targets are fetched lazily on first dialog open (see initialize);
-        // the loaded flags avoid re-fetching a legitimately empty list. A reload
+        // People are fetched lazily on first dialog open (see initialize).
+        // Their loaded flag avoids re-fetching a legitimately empty list. A reload
         // is also needed when a previous search left a filtered subset behind.
         if ((!usersLoaded || usersListFiltered) && !state.isLoadingUsers) {
             loadAvailableUsers()
         }
         // Fetched for everyone: any member may share with their own organisations' roles
         // (BossConsole 20261215120000), so the Roles tab no longer depends on the global
-        // permission alone. A permission flipping while the dialog is open re-fetches in
-        // observeRoleSharePermission, because it widens the list to every role.
-        if (!rolesLoaded && !state.isLoadingRoles) {
+        // permission alone. Refresh even successful empty results on each opening: joining
+        // or leaving an organisation need not change the account or global permission.
+        // A new request supersedes any earlier opening's unfinished request.
+        if (!rolesRpcMissing) {
             loadAvailableRoles()
         }
     }
 
     fun hideShareDialog() {
         shareRequestGeneration++
+        rolesRequestGeneration++
         state = state.copy(
             showShareDialog = false,
             selectedSecret = null,
@@ -900,6 +904,8 @@ class SecretManagerViewModel(
             isLoadingShares = false,
             shareDialogError = null,
             shareRolesError = null,
+            availableRoles = emptyList(),
+            isLoadingRoles = false,
         )
     }
 
@@ -1291,7 +1297,7 @@ class SecretManagerViewModel(
             state = state.copy(isLoadingRoles = false)
             return
         }
-        state = state.copy(isLoadingRoles = true)
+        state = state.copy(availableRoles = emptyList(), isLoadingRoles = true)
         // The list depends on the permission: an answer that lands after the permission
         // flipped belongs to the old one and is dropped (observeRoleSharePermission bumps this).
         val generation = ++rolesRequestGeneration
@@ -1303,13 +1309,13 @@ class SecretManagerViewModel(
             val shareable = reply.getOrNull()?.let(ShareTargets::parseShareableRoles)
             if (shareable != null) {
                 logTiming("rpc(${ShareTargets.ROLES_RPC})", elapsedMsSince(startedAt), "${shareable.size} roles")
-                rolesLoaded = true
+                rolesRpcMissing = false
                 state = state.copy(availableRoles = shareable, isLoadingRoles = false, shareRolesError = null)
                 return@launch
             }
             val missing = ShareTargets.isMissingFunction(reply.exceptionOrNull()?.message)
             if (missing && !state.canShareWithRoles) {
-                rolesLoaded = true
+                rolesRpcMissing = true
                 state = state.copy(availableRoles = emptyList(), isLoadingRoles = false, shareRolesError = null)
                 return@launch
             }
@@ -1323,13 +1329,13 @@ class SecretManagerViewModel(
                 runCatching { json.decodeFromString<List<ShareRoleRow>>(it) }.getOrNull()
             }
             if (roles != null) {
-                rolesLoaded = true
+                rolesRpcMissing = false
                 state = state.copy(availableRoles = roles, isLoadingRoles = false, shareRolesError = null)
             } else {
                 val error = fallback?.exceptionOrNull()?.message ?: reply.exceptionOrNull()?.message
                     ?: reply.getOrNull()?.let(ShareTargets::failureReason)
                 logTiming("share roles", elapsedMsSince(startedAt), "lookup failed", failed = true)
-                rolesLoaded = false
+                rolesRpcMissing = false
                 state = state.copy(
                     availableRoles = emptyList(), isLoadingRoles = false,
                     shareRolesError = ShareTargets.friendlyError(error, "Couldn't load roles. Try again."),

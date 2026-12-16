@@ -17,6 +17,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.runCurrent
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -403,6 +404,96 @@ class ShareTargetsTest {
     }
 
     @Test
+    fun `reopening discovers roles after joining an organisation`() = runTest {
+        val backend = ScriptedSupabase(roles = """{"success":true,"data":[]}""")
+        val vm = viewModel(this, backend)
+        advanceUntilIdle()
+        assertEquals(0, backend.roleRpcCalls, "role discovery stays lazy")
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+        assertFalse(vm.state.showRolesTab)
+        vm.hideShareDialog()
+
+        backend.roles = """{"success":true,"data":[{"id":"new-role","name":"Member"}]}"""
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+        assertEquals(2, backend.roleRpcCalls)
+        assertEquals(listOf("new-role"), vm.state.availableRoles.map { it.id })
+        assertTrue(vm.state.showRolesTab)
+        vm.dispose()
+    }
+
+    @Test
+    fun `reopening clears roles after leaving an organisation`() = runTest {
+        val backend = ScriptedSupabase(roles = """{"success":true,"data":[{"id":"old-role","name":"Member"}]}""", rolesLatency = 100)
+        val vm = viewModel(this, backend)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+        assertTrue(vm.state.canShareWithRole("old-role"))
+        vm.hideShareDialog()
+
+        backend.roles = """{"success":true,"data":[]}"""
+        vm.showShareDialog(SECRET)
+        assertTrue(vm.state.isLoadingRoles)
+        assertTrue(vm.state.availableRoles.isEmpty(), "old roles cannot be acted on during refresh")
+        assertFalse(vm.state.canShareWithRole("old-role"))
+        advanceUntilIdle()
+        assertEquals(2, backend.roleRpcCalls)
+        assertFalse(vm.state.showRolesTab)
+        assertTrue(vm.state.availableRoles.isEmpty())
+        vm.dispose()
+    }
+
+    @Test
+    fun `a role response from a closed dialog cannot replace the reopened result`() = runTest {
+        val releaseOld = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var calls = 0
+        val backend = object : SupabaseDataProvider by ScriptedSupabase() {
+            override suspend fun rpc(function: String, parameters: String): Result<String> {
+                if (function != ShareTargets.ROLES_RPC) return Result.success("""{"success":true,"data":[]}""")
+                if (++calls == 1) {
+                    releaseOld.await()
+                    return Result.success("""{"success":true,"data":[{"id":"old-role","name":"Member"}]}""")
+                }
+                return Result.success("""{"success":true,"data":[]}""")
+            }
+        }
+        val vm = viewModel(this, backend)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        runCurrent()
+        assertEquals(1, calls)
+        vm.hideShareDialog()
+        vm.showShareDialog(SECRET)
+        runCurrent()
+        assertEquals(2, calls, "reopening supersedes the earlier request")
+        assertFalse(vm.state.isLoadingRoles)
+        releaseOld.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(vm.state.availableRoles.isEmpty())
+        assertFalse(vm.state.canShareWithRole("old-role"))
+        vm.dispose()
+    }
+
+    @Test
+    fun `an ordinary member caches only a missing roles RPC across openings`() = runTest {
+        val backend = ScriptedSupabase(roles = null)
+        val vm = viewModel(this, backend)
+        advanceUntilIdle()
+        repeat(2) {
+            vm.showShareDialog(SECRET)
+            advanceUntilIdle()
+            assertNull(vm.state.shareRolesError)
+            assertFalse(vm.state.showRolesTab)
+            vm.hideShareDialog()
+        }
+        assertEquals(1, backend.roleRpcCalls)
+        assertEquals(0, backend.roleSelects, "missing RPC does not grant access to the global role table")
+        vm.dispose()
+    }
+
+    @Test
     fun `member role errors survive successful people lookup in either completion order and recover`() = runTest {
         for (rolesFirst in listOf(true, false)) {
             for (failure in listOf("HTTP 500", "HTTP 401", "envelope", "malformed", "throws")) {
@@ -523,12 +614,15 @@ class ShareTargetsTest {
     private class ScriptedSupabase(
         var recipients: String? = """{"success":true,"data":[]}""",
         var directory: String? = "[]",
-        private val roles: String? = null,
+        var roles: String? = null,
+        private val rolesLatency: Long = 0L,
         /** Virtual milliseconds the recipients RPC takes for a given params body. */
         private val latency: (String) -> Long = { 0L },
     ) : SupabaseDataProvider {
         val recipientParams = mutableListOf<String>()
         var roleSelects = 0
+            private set
+        var roleRpcCalls = 0
             private set
 
         override suspend fun select(table: String, columns: String, filters: List<QueryFilter>, range: QueryRange?): Result<String> =
@@ -546,7 +640,11 @@ class ShareTargetsTest {
                     kotlinx.coroutines.delay(latency(parameters))
                     recipients
                 }
-                ShareTargets.ROLES_RPC -> roles
+                ShareTargets.ROLES_RPC -> {
+                    roleRpcCalls++
+                    kotlinx.coroutines.delay(rolesLatency)
+                    roles
+                }
                 else -> null
             }
             return body?.let { Result.success(it) } ?: Result.failure(IllegalStateException("rpc($function): Supabase request failed (HTTP 404)"))
