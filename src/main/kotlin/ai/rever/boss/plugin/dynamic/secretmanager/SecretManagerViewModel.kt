@@ -214,6 +214,8 @@ class SecretManagerViewModel(
                     state = state.copy(
                         availableUsers = emptyList(),
                         availableRoles = emptyList(),
+                        shareRolesError = null,
+                        shareDialogError = null,
                         isLoadingUsers = false,
                         isLoadingRoles = false,
                     )
@@ -237,7 +239,7 @@ class SecretManagerViewModel(
                     // fetch already in flight under the old permission.
                     rolesLoaded = false
                     rolesRequestGeneration++
-                    state = state.copy(availableRoles = emptyList(), isLoadingRoles = false)
+                    state = state.copy(availableRoles = emptyList(), isLoadingRoles = false, shareRolesError = null)
                     if (state.showShareDialog) {
                         loadAvailableRoles()
                     }
@@ -870,6 +872,7 @@ class SecretManagerViewModel(
             secretShareTargets = emptyMap(),
             isLoadingShares = false,
             shareDialogError = null,
+            shareRolesError = null,
         )
         loadSecretShares(secret.id)
         // Share targets are fetched lazily on first dialog open (see initialize);
@@ -896,6 +899,7 @@ class SecretManagerViewModel(
             secretShareTargets = emptyMap(),
             isLoadingShares = false,
             shareDialogError = null,
+            shareRolesError = null,
         )
     }
 
@@ -1294,37 +1298,43 @@ class SecretManagerViewModel(
 
         scope.launch {
             val startedAt = System.nanoTime()
-            val reply = provider.rpc(ShareTargets.ROLES_RPC, "{}")
-            if (generation != rolesRequestGeneration) return@launch
+            val reply = settled { provider.rpc(ShareTargets.ROLES_RPC, "{}") }
+            if (disposed || generation != rolesRequestGeneration) return@launch
             val shareable = reply.getOrNull()?.let(ShareTargets::parseShareableRoles)
             if (shareable != null) {
                 logTiming("rpc(${ShareTargets.ROLES_RPC})", elapsedMsSince(startedAt), "${shareable.size} roles")
                 rolesLoaded = true
-                state = state.copy(availableRoles = shareable, isLoadingRoles = false)
+                state = state.copy(availableRoles = shareable, isLoadingRoles = false, shareRolesError = null)
                 return@launch
             }
-            if (!state.canShareWithRoles) {
-                // No permission: nothing else this user could share with. Cached only when the
-                // backend has no such function (an older deployment); a transient failure stays
-                // uncached so the next dialog open asks again.
-                rolesLoaded = ShareTargets.isMissingFunction(reply.exceptionOrNull()?.message)
-                state = state.copy(availableRoles = emptyList(), isLoadingRoles = false)
+            val missing = ShareTargets.isMissingFunction(reply.exceptionOrNull()?.message)
+            if (missing && !state.canShareWithRoles) {
+                rolesLoaded = true
+                state = state.copy(availableRoles = emptyList(), isLoadingRoles = false, shareRolesError = null)
                 return@launch
             }
-            provider.select(table = "roles", columns = "id,name,description")
-                .onSuccess { jsonStr ->
-                    if (generation != rolesRequestGeneration) return@onSuccess
-                    val roles = json.decodeFromString<List<ShareRoleRow>>(jsonStr)
-                    logTiming("select(roles)", elapsedMsSince(startedAt), "${roles.size} roles")
-                    rolesLoaded = true
-                    state = state.copy(availableRoles = roles, isLoadingRoles = false)
-                }.onFailure { exception ->
-                    if (generation != rolesRequestGeneration) return@onFailure
-                    val error = exception.message ?: "Unknown error"
-                    logTiming("select(roles)", elapsedMsSince(startedAt), error, failed = true)
-                    state = state.copy(isLoadingRoles = false)
-                    shareFailure(ShareTargets.friendlyError(error, "Couldn't load roles. Try again."))
-                }
+            // Only a missing RPC permits the legacy full-table fallback. Auth, transport and
+            // malformed replies remain failures, even if another lookup happens to succeed.
+            val fallback = if (missing && state.canShareWithRoles) {
+                settled { provider.select(table = "roles", columns = "id,name,description") }
+            } else null
+            if (disposed || generation != rolesRequestGeneration) return@launch
+            val roles = fallback?.getOrNull()?.let {
+                runCatching { json.decodeFromString<List<ShareRoleRow>>(it) }.getOrNull()
+            }
+            if (roles != null) {
+                rolesLoaded = true
+                state = state.copy(availableRoles = roles, isLoadingRoles = false, shareRolesError = null)
+            } else {
+                val error = fallback?.exceptionOrNull()?.message ?: reply.exceptionOrNull()?.message
+                    ?: reply.getOrNull()?.let(ShareTargets::failureReason)
+                logTiming("share roles", elapsedMsSince(startedAt), "lookup failed", failed = true)
+                rolesLoaded = false
+                state = state.copy(
+                    availableRoles = emptyList(), isLoadingRoles = false,
+                    shareRolesError = ShareTargets.friendlyError(error, "Couldn't load roles. Try again."),
+                )
+            }
         }
     }
 
@@ -1528,6 +1538,7 @@ data class SecretManagerState(
     val errorMessage: String? = null,
     /** A share-dialog failure, shown inside the dialog (the panel error renders behind it). */
     val shareDialogError: String? = null,
+    val shareRolesError: String? = null,
     val searchQuery: String = "",
     val showCreateDialog: Boolean = false,
     val showEditDialog: Boolean = false,
@@ -1584,6 +1595,8 @@ data class SecretManagerState(
     /** Where each provider's credential currently comes from, for add-vs-change. */
     val aiProviderSources: Map<String, CredentialSource> = emptyMap()
 ) {
+    val shareErrors: String? get() = listOfNotNull(shareDialogError, shareRolesError).distinct().joinToString("\n").ifEmpty { null }
+
     /** The share dialog's Roles tab: the global permission, or any role the server offered. */
     val showRolesTab: Boolean get() = canShareWithRoles || availableRoles.isNotEmpty()
 

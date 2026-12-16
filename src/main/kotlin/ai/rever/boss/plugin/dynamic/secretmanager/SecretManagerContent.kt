@@ -564,7 +564,8 @@ private fun SecretManagerView(
             isLoading = state.isOperationInProgress,
             isLoadingShares = state.isLoadingShares,
             isLoadingUsers = state.isLoadingUsers,
-            error = state.shareDialogError,
+            error = state.shareErrors,
+            onRetryRoles = if (state.shareRolesError != null) ({ viewModel.loadAvailableRoles() }) else null,
         )
     }
 
@@ -2227,6 +2228,7 @@ private fun ShareSecretDialog(
     isLoadingShares: Boolean,
     isLoadingUsers: Boolean,
     error: String? = null,
+    onRetryRoles: (() -> Unit)? = null,
 ) {
     var searchQuery by remember { mutableStateOf("") }
     // Clicks write `tabSelection`; every read goes through the clamped `selectedTab`.
@@ -2361,6 +2363,12 @@ private fun ShareSecretDialog(
                         style = SecretPanelType.meta,
                         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
                     )
+                }
+
+                if (onRetryRoles != null) {
+                    TextButton(onClick = onRetryRoles) {
+                        Text("Retry roles", style = SecretPanelType.meta)
+                    }
                 }
 
                 if (selectedTab == 0) {

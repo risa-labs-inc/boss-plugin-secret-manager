@@ -814,8 +814,11 @@ caller may pick. In this panel:
   failure for a plain user (the view holds only their own row) and an empty list for an admin.
 - `friendlyError` passes the RPCs' own `Unauthorized: ...` wording through and replaces transport and
   database text (`violates`, `constraint`, `relation "`, `row-level security`, ...) with a fallback.
-- Failures in the share dialog go to `shareDialogError`, shown **inside** the dialog;
-  `errorMessage` renders behind the modal.
+- People/action failures in the share dialog go to `shareDialogError`; role lookup failures
+  have their own `shareRolesError`. `shareErrors` combines them inside the dialog, so a
+  successful people lookup cannot erase a roles outage or the reverse. Failed roles are
+  cleared and retryable with **Retry roles**; only a missing RPC permits the permission-gated
+  full-table fallback. `errorMessage` renders behind the modal.
 
 The notes below describe the original permission flag and still apply to it.
 

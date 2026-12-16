@@ -380,7 +380,7 @@ class RoleShareGateTest {
         }
 
         override suspend fun rpc(function: String, parameters: String): Result<String> =
-            Result.success("[]")
+            Result.failure(IllegalStateException("Supabase request failed (HTTP 404)"))
     }
 
     private companion object {

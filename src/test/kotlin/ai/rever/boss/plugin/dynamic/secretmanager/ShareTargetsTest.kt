@@ -402,6 +402,64 @@ class ShareTargetsTest {
         assertEquals(listOf("r1"), vm.state.availableRoles.map { it.id })
     }
 
+    @Test
+    fun `member role errors survive successful people lookup in either completion order and recover`() = runTest {
+        for (rolesFirst in listOf(true, false)) {
+            for (failure in listOf("HTTP 500", "HTTP 401", "envelope", "malformed", "throws")) {
+                var recovered = false
+                val backend = object : SupabaseDataProvider by ScriptedSupabase() {
+                    override suspend fun rpc(function: String, parameters: String): Result<String> {
+                        if (function == ShareTargets.ROLES_RPC) {
+                            kotlinx.coroutines.delay(if (rolesFirst) 10 else 100)
+                            if (recovered) return Result.success("""{"success":true,"data":[{"id":"r1","name":"Member"}]}""")
+                            return when (failure) {
+                                "envelope" -> Result.success("""{"success":false,"error":"Not authenticated"}""")
+                                "malformed" -> Result.success("not json")
+                                "throws" -> throw IllegalStateException("HTTP 500")
+                                else -> Result.failure(IllegalStateException(failure))
+                            }
+                        }
+                        kotlinx.coroutines.delay(if (rolesFirst) 100 else 10)
+                        return Result.success("""{"success":true,"data":[{"user_id":"u2","email":"mate@example.com"}]}""")
+                    }
+                }
+                val vm = viewModel(this, backend)
+                advanceUntilIdle()
+                vm.showShareDialog(SECRET)
+                advanceUntilIdle()
+                assertTrue(vm.state.shareRolesError != null, "$failure / rolesFirst=$rolesFirst")
+                assertEquals(vm.state.shareRolesError, vm.state.shareErrors)
+                assertTrue(vm.state.availableRoles.isEmpty())
+                assertEquals(listOf("u2"), vm.state.availableUsers.map { it.id })
+                vm.searchUsersForSharing("mate")
+                advanceUntilIdle()
+                assertTrue(vm.state.shareErrors != null, "people success cannot clear roles error")
+                recovered = true
+                vm.loadAvailableRoles()
+                advanceUntilIdle()
+                assertNull(vm.state.shareErrors)
+                assertTrue(vm.state.showRolesTab)
+                assertEquals(listOf("r1"), vm.state.availableRoles.map { it.id })
+                vm.dispose()
+            }
+        }
+    }
+
+    @Test
+    fun `role recovery cannot clear a people failure`() = runTest {
+        val backend = ScriptedSupabase(recipients = null, directory = null,
+            roles = """{"success":true,"data":[{"id":"r1","name":"Member"}]}""")
+        val vm = viewModel(this, backend)
+        advanceUntilIdle()
+        vm.showShareDialog(SECRET)
+        advanceUntilIdle()
+        val peopleError = vm.state.shareDialogError
+        assertTrue(peopleError != null)
+        vm.loadAvailableRoles()
+        advanceUntilIdle()
+        assertEquals(peopleError, vm.state.shareErrors)
+    }
+
     private fun viewModelWith(test: TestScope, supabase: SupabaseDataProvider, secrets: SecretDataProvider, auth: AuthDataProvider) =
         SecretManagerViewModel(
             secretDataProvider = secrets,
